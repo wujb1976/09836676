@@ -4,6 +4,8 @@ import requests
 import time
 import concurrent.futures
 import subprocess
+import socket
+import sys
 from datetime import datetime, timezone, timedelta
 
 # ===============================
@@ -14,6 +16,10 @@ FOFA_URLS = {
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
 }
+
+REQUEST_TIMEOUT = 30
+MAX_RETRIES = 3
+RETRY_SLEEP = 5
 
 COUNTER_FILE = "py/fofa/计数.txt"
 IP_DIR = "py/fofa/ip"
@@ -179,6 +185,20 @@ def save_run_count(count):
         print(f"⚠️ 写计数文件失败：{e}")
 
 
+def fetch_with_retry(url, headers=None, timeout=REQUEST_TIMEOUT, tries=MAX_RETRIES):
+    """带重试的 GET；全部失败时抛异常，避免静默吞掉错误。"""
+    last_error = None
+    for attempt in range(1, tries + 1):
+        try:
+            return requests.get(url, headers=headers, timeout=timeout)
+        except Exception as exc:
+            last_error = exc
+            print(f"⚠️ 请求失败（{attempt}/{tries}）：{url} -> {exc}")
+            if attempt < tries:
+                time.sleep(RETRY_SLEEP)
+    raise RuntimeError(f"请求失败，已重试 {tries} 次：{url}") from last_error
+
+
 # ===============================
 def get_isp_from_api(data):
     isp_raw = (data.get("isp") or "").lower()
@@ -214,13 +234,13 @@ def first_stage():
 
     for url, filename in FOFA_URLS.items():
         print(f"📡 正在爬取 {filename} ...")
-        try:
-            r = requests.get(url, headers=HEADERS, timeout=15)
-            urls_all = re.findall(r'<a href="http://(.*?)"', r.text)
-            all_ips.update(u.strip() for u in urls_all if u.strip())
-        except Exception as e:
-            print(f"❌ 爬取失败：{e}")
+        r = fetch_with_retry(url, headers=HEADERS, timeout=REQUEST_TIMEOUT)
+        urls_all = re.findall(r'<a href="http://(.*?)"', r.text)
+        all_ips.update(u.strip() for u in urls_all if u.strip())
         time.sleep(3)
+
+    if not all_ips:
+        raise RuntimeError("爬取成功但没有解析到任何 IP，终止本次运行")
 
     province_isp_dict = {}
 
@@ -241,7 +261,7 @@ def first_stage():
             else:
                 ip = host
 
-            res = requests.get(f"http://ip-api.com/json/{ip}?lang=zh-CN", timeout=10)
+            res = fetch_with_retry(f"http://ip-api.com/json/{ip}?lang=zh-CN", timeout=10, tries=2)
             data = res.json()
 
             province = data.get("regionName", "未知")
@@ -262,7 +282,6 @@ def first_stage():
             continue
 
     count = get_run_count() + 1
-    save_run_count(count)
 
     for filename, ip_set in province_isp_dict.items():
         path = os.path.join(IP_DIR, filename)
@@ -274,6 +293,7 @@ def first_stage():
         except Exception as e:
             print(f"❌ 写入 {path} 失败：{e}")
 
+    save_run_count(count)
     print(f"✅ 第一阶段完成，当前轮次：{count}")
     return count
 
@@ -474,21 +494,7 @@ def third_stage():
     except Exception as e:
         print(f"❌ 写 IPTV.txt 失败：{e}")
 
-# ===============================
-# 文件推送
-def push_all_files():
-    print("🚀 推送所有更新文件到 GitHub...")
-    try:
-        os.system('git config --global user.name "github-actions"')
-        os.system('git config --global user.email "github-actions@users.noreply.github.com"')
-    except Exception:
-        pass
-
-    os.system("git add py/fofa/计数.txt || true")
-    os.system("git add py/fofa/ip/*.txt || true")
-    os.system("git add py/fofa/IPTV.txt || true")
-    os.system('git commit -m "自动更新：计数、IP文件、IPTV.txt" || echo "⚠️ 无需提交"')
-    os.system("git push origin main || echo '⚠️ 推送失败'")
+# 推送统一由 GitHub Actions 工作流负责，脚本内不再执行 git 操作
 
 # ===============================
 # 主执行逻辑
@@ -497,7 +503,11 @@ if __name__ == "__main__":
     os.makedirs(IP_DIR, exist_ok=True)
     os.makedirs(RTP_DIR, exist_ok=True)
 
-    run_count = first_stage()
+    try:
+        run_count = first_stage()
+    except Exception as exc:
+        print(f"❌ 第一阶段失败，终止运行：{exc}", flush=True)
+        sys.exit(1)
 
     if run_count % 10 == 0:
         second_stage()
@@ -505,4 +515,4 @@ if __name__ == "__main__":
     else:
         print("ℹ️ 本次不是 10 的倍数，跳过第二、三阶段")
 
-    push_all_files()
+    print("✅ 脚本执行完成，推送交给 GitHub Actions 工作流")
