@@ -12,7 +12,7 @@ from typing import List, Tuple, Dict, Set
 import socket
 import statistics
 
-URL_FILE = "https://raw.githubusercontent.com/adminouyang/231006/refs/heads/main/py/Hotel/hotel_ip.txt"
+URL_FILE = "https://gh-proxy.com/https://github.com/wujb1976/09836676/blob/main/py/Hotel/hotel_ip.txt"
 
 CHANNEL_CATEGORIES = {
     "央视频道": [
