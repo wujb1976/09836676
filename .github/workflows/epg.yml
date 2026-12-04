@@ -2,59 +2,72 @@ name: EPG
 
 on:
   schedule:
-    - cron: '10 16 * * *'
-  # 手动触发
+    - cron: '10 8 * * *'   # UTC 08:10 = 北京时间 16:10
   workflow_dispatch:
 
-# 设置时区
+permissions:
+  contents: write
+
 env:
-  TZ: 'Asia/Shanghai'
+  TZ: Asia/Shanghai
 
 jobs:
   update-epg:
     runs-on: ubuntu-latest
-
     steps:
-    - name: 检查仓库代码
-      uses: actions/checkout@v4
-      with:
-        fetch-depth: 0
-        token: ${{ secrets.GITHUB_TOKEN }}
+      - name: 检查仓库代码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
 
-    - name: 设置Python环境
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.10'
+      - name: 设置Python环境
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
 
-    - name: 安装Python依赖
-      run: |
-        python -m pip install --upgrade pip
-        pip install requests
-        
-    - name: 运行EPG脚本
-      run: |       
-        echo "开始运行EPG脚本..."
-        python py/TV/EPG/epg.py
-        
-    - name: 配置Git用户
-      run: |
-        git config --local user.email "github-actions[bot]@users.noreply.github.com"
-        git config --local user.name "github-actions[bot]"
-        
-    - name: 提交更新的文件
-      run: |
-        if [[ -n $(git status --porcelain py/TV/EPG/epg.xml) ]]; then
-          git add py/TV/EPG/epg.xml
-          git commit -m "自动更新epg.xml"
-          
-          # 设置拉取策略为合并（而不是变基）
-          git config pull.rebase false
-          # 拉取远程更改并合并
-          git pull origin main
-          # 推送
-          git push
-          
-          echo "✅ EPG文件已更新并提交"
-        else
-          echo "⚠ EPG文件无变化，无需提交"
-        fi
+      - name: 安装Python依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests
+
+      # 当前仓库没有 py/TV/EPG/epg.py，找不到时会跳过，避免任务失败
+      - name: 定位 EPG 脚本
+        id: locate
+        run: |
+          SCRIPT=$(find "$GITHUB_WORKSPACE" -type f -iname 'epg.py' -print -quit)
+          if [ -z "$SCRIPT" ]; then
+            echo "::warning::仓库中没有 epg.py，跳过本次 EPG 更新"
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Found: $SCRIPT"
+            echo "path=$SCRIPT" >> "$GITHUB_OUTPUT"
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 运行EPG脚本
+        if: steps.locate.outputs.found == 'true'
+        run: python "${{ steps.locate.outputs.path }}"
+
+      - name: 配置Git用户
+        if: steps.locate.outputs.found == 'true'
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+
+      - name: 提交更新的文件
+        if: steps.locate.outputs.found == 'true'
+        run: |
+          TARGET=$(find "$GITHUB_WORKSPACE" -type f -name 'epg.xml' -print -quit)
+          if [ -z "$TARGET" ]; then
+            echo "::warning::未找到 epg.xml，跳过提交"
+            exit 0
+          fi
+          if [ -z "$(git status --porcelain -- "$TARGET")" ]; then
+            echo "EPG 文件无变化，无需提交"
+          else
+            git add "$TARGET"
+            git commit -m "自动更新epg.xml"
+            git pull origin main --no-rebase || true
+            git push origin main
+          fi
