@@ -7,6 +7,7 @@ import subprocess
 import socket
 import sys
 from datetime import datetime, timezone, timedelta
+from urllib.parse import quote
 
 # ===============================
 # 配置区
@@ -16,6 +17,32 @@ FOFA_URLS = {
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
 }
+
+# FOFA 官方 API：在 GitHub 仓库 Secrets 中配置 FOFA_EMAIL / FOFA_KEY
+FOFA_EMAIL = os.environ.get("FOFA_EMAIL", "").strip()
+FOFA_KEY = os.environ.get("FOFA_KEY", "").strip()
+FOFA_API_URL = "https://fofa.info/api/v1/search/all"
+FOFA_QUERY_B64 = "InVkcHh5IiAmJiBjb3VudHJ5PSJDTiI="  # "udpxy" && country="CN"
+FOFA_PAGE_SIZE = int(os.environ.get("FOFA_PAGE_SIZE", "100"))
+FOFA_MAX_PAGES = int(os.environ.get("FOFA_MAX_PAGES", "2"))
+FOFA_ALLOW_EMPTY = os.environ.get("FOFA_ALLOW_EMPTY", "").lower() in ("1", "true", "yes")
+
+# 免费公开 udpxy IP 列表（无需账号）。文件名已包含省份+运营商，例如 安徽电信_ip.txt
+FREE_IP_SOURCES = [
+    {
+        "api": "https://api.github.com/repos/Wind5170/TV/contents/ip",
+        "raw": "https://raw.githubusercontent.com/Wind5170/TV/main/ip/{name}",
+        "suffix": "_ip.txt",
+        "mode": "filename",
+    },
+    {
+        "api": "https://api.github.com/repos/adminouyang/231006/contents/py/udpxy",
+        "raw": "https://raw.githubusercontent.com/adminouyang/231006/main/py/udpxy/{name}",
+        "names": ["test_ip.txt"],
+        "mode": "inline_tag",
+    },
+]
+FREE_MAX_FILES = int(os.environ.get("FREE_MAX_FILES", "0"))  # 0 = 全部
 
 REQUEST_TIMEOUT = 30
 MAX_RETRIES = 3
@@ -185,12 +212,15 @@ def save_run_count(count):
         print(f"⚠️ 写计数文件失败：{e}")
 
 
-def fetch_with_retry(url, headers=None, timeout=REQUEST_TIMEOUT, tries=MAX_RETRIES):
-    """带重试的 GET；全部失败时抛异常，避免静默吞掉错误。"""
+def fetch_with_retry(url, headers=None, timeout=REQUEST_TIMEOUT, tries=MAX_RETRIES, params=None):
+    """带重试的 GET；HTTP 4xx/5xx 和超时都会抛异常，避免静默吞掉错误。"""
     last_error = None
     for attempt in range(1, tries + 1):
         try:
-            return requests.get(url, headers=headers, timeout=timeout)
+            resp = requests.get(url, headers=headers, params=params, timeout=timeout)
+            if resp.status_code >= 400:
+                raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+            return resp
         except Exception as exc:
             last_error = exc
             print(f"⚠️ 请求失败（{attempt}/{tries}）：{url} -> {exc}")
@@ -198,6 +228,190 @@ def fetch_with_retry(url, headers=None, timeout=REQUEST_TIMEOUT, tries=MAX_RETRI
                 time.sleep(RETRY_SLEEP)
     raise RuntimeError(f"请求失败，已重试 {tries} 次：{url}") from last_error
 
+
+IP_RE = re.compile(r"^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)$")
+
+
+def row_to_ip_port(row):
+    """兼容 FOFA fields=ip,host,port 及默认 host,ip,port 两种列顺序。"""
+    if not isinstance(row, (list, tuple)) or len(row) < 2:
+        return None
+    ip = None
+    port = None
+    for cell in row:
+        text = str(cell or "").strip()
+        if not text:
+            continue
+        if ip is None and IP_RE.match(text.split("/")[0]):
+            ip = text.split("/")[0]
+        elif port is None and text.isdigit() and 1 <= int(text) <= 65535:
+            port = text
+    if ip is None:
+        for cell in row:
+            text = str(cell or "").strip().replace("https://", "").replace("http://", "")
+            host = text.split("/")[0].split(":")[0]
+            if host and "." in host:
+                ip = host
+                break
+    if ip is None:
+        return None
+    if port is None:
+        for cell in row:
+            text = str(cell or "").strip()
+            if ":" in text:
+                tail = text.rsplit(":", 1)[-1]
+                if tail.isdigit():
+                    port = tail
+                    break
+    return f"{ip}:{port}" if port else ip
+
+
+def fetch_fofa_ips():
+    """优先走 FOFA 官方 API；没有配置凭据时退回旧网页解析并给出明确提示。"""
+    all_ips = set()
+
+    if FOFA_EMAIL and FOFA_KEY:
+        print(f"🔑 使用 FOFA 官方 API（{FOFA_EMAIL}），每页 {FOFA_PAGE_SIZE} 条，最多 {FOFA_MAX_PAGES} 页")
+        for page in range(1, FOFA_MAX_PAGES + 1):
+            params = {
+                "email": FOFA_EMAIL,
+                "key": FOFA_KEY,
+                "qbase64": FOFA_QUERY_B64,
+                "fields": "ip,host,port",
+                "size": FOFA_PAGE_SIZE,
+                "page": page,
+            }
+            r = fetch_with_retry(FOFA_API_URL, headers=HEADERS, params=params, timeout=REQUEST_TIMEOUT)
+            try:
+                data = r.json()
+            except Exception as exc:
+                raise RuntimeError(f"FOFA API 返回的不是 JSON：{r.text[:200]}") from exc
+            if data.get("error"):
+                raise RuntimeError(f"FOFA API 错误：{data.get('errmsg') or data}")
+            results = data.get("results") or []
+            before = len(all_ips)
+            for row in results:
+                item = row_to_ip_port(row)
+                if item:
+                    all_ips.add(item)
+            print(f"📄 第 {page} 页：返回 {len(results)} 条，新增 {len(all_ips) - before} 条，累计 {len(all_ips)} 条")
+            if len(results) < FOFA_PAGE_SIZE:
+                break
+            time.sleep(1)
+        if not all_ips:
+            raise RuntimeError("FOFA API 返回成功但没有解析到任何 IP，请检查查询语法和账号权限")
+        return all_ips
+
+    raise RuntimeError("未配置 FOFA_EMAIL / FOFA_KEY，请使用免费列表模式")
+
+
+# ===============================
+# 免费公开列表（无需 FOFA 账号）
+def is_public_ip_port(text):
+    m = re.match(r"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3}):(\d{1,5})$", text.strip())
+    if not m:
+        return False
+    a, b, c, d, port = map(int, m.groups())
+    if max(a, b, c, d) > 255 or not (1 <= port <= 65535):
+        return False
+    if a in (0, 10, 127) or a >= 224:
+        return False
+    if a == 192 and b == 168:
+        return False
+    if a == 172 and 16 <= b <= 31:
+        return False
+    if a == 169 and b == 254:
+        return False
+    if a == 100 and 64 <= b <= 127:
+        return False
+    return True
+
+
+def parse_free_ip_file(text):
+    ips = set()
+    for line in text.splitlines():
+        line = line.strip().lstrip("\ufeff").strip()
+        if not line or line.startswith("#"):
+            continue
+        item = line.split()[0].split("$")[0].split(",")[0].strip()
+        if is_public_ip_port(item):
+            ips.add(item)
+    return ips
+
+
+def parse_inline_tag_file(text):
+    """解析 ip:port$省份运营商 格式，返回 {输出文件名: set(ip:port)}。"""
+    result = {}
+    for line in text.splitlines():
+        line = line.strip().lstrip("\ufeff").strip()
+        if not line or line.startswith("#") or "$" not in line:
+            continue
+        addr, tag = line.split("$", 1)
+        addr = addr.strip()
+        tag = tag.strip()
+        if not tag or not is_public_ip_port(addr):
+            continue
+        out_name = re.sub(r"[^\w\u4e00-\u9fff]", "", tag) + ".txt"
+        result.setdefault(out_name, set()).add(addr)
+    return result
+
+
+def fetch_free_ip_lists():
+    """从公开仓库拉取按省份/运营商分类的 udpxy ip:port 列表。"""
+    result = {}
+    for src in FREE_IP_SOURCES:
+        print(f"🌐 读取免费源目录：{src['api']}")
+        try:
+            r = fetch_with_retry(
+                src["api"],
+                headers={**HEADERS, "Accept": "application/vnd.github+json"},
+                timeout=REQUEST_TIMEOUT,
+            )
+            entries = r.json()
+        except Exception as exc:
+            print(f"⚠️ 免费源目录读取失败，跳过：{src['api']} -> {exc}")
+            continue
+        if not isinstance(entries, list):
+            print(f"⚠️ 免费源目录返回异常，跳过：{str(entries)[:200]}")
+            continue
+
+        names = set(src.get("names", []))
+        suffix = src.get("suffix", "\0")
+        files = [e for e in entries
+                 if e.get("type") == "file"
+                 and (e.get("name") in names or e.get("name", "").endswith(suffix))]
+        if FREE_MAX_FILES and src.get("mode") == "filename":
+            files = files[:FREE_MAX_FILES]
+        print(f"📚 发现 {len(files)} 个文件（{src.get('mode', 'filename')}）")
+        if not files:
+            continue
+
+        def grab(entry):
+            name = entry["name"]
+            raw = entry.get("download_url") or src["raw"].format(name=quote(name))
+            resp = fetch_with_retry(raw, headers=HEADERS, timeout=REQUEST_TIMEOUT, tries=2)
+            return name, resp.text
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            futures = {ex.submit(grab, e): e["name"] for e in files}
+            for fut in concurrent.futures.as_completed(futures):
+                name = futures[fut]
+                try:
+                    _, text = fut.result()
+                except Exception as exc:
+                    print(f"⚠️ 读取 {name} 失败：{exc}")
+                    continue
+                if src.get("mode") == "inline_tag":
+                    parsed = parse_inline_tag_file(text)
+                else:
+                    ips = parse_free_ip_file(text)
+                    parsed = {name[:-len(suffix)] + ".txt": ips} if ips else {}
+                for out_name, ips in parsed.items():
+                    result.setdefault(out_name, set()).update(ips)
+                    print(f"  {out_name}: {len(ips)} 条")
+    if not result:
+        raise RuntimeError("所有免费源均不可用，未获取到任何 IP")
+    return result
 
 # ===============================
 def get_isp_from_api(data):
@@ -230,17 +444,28 @@ def get_isp_by_regex(ip):
 # 第一阶段
 def first_stage():
     os.makedirs(IP_DIR, exist_ok=True)
-    all_ips = set()
 
-    for url, filename in FOFA_URLS.items():
-        print(f"📡 正在爬取 {filename} ...")
-        r = fetch_with_retry(url, headers=HEADERS, timeout=REQUEST_TIMEOUT)
-        urls_all = re.findall(r'<a href="http://(.*?)"', r.text)
-        all_ips.update(u.strip() for u in urls_all if u.strip())
-        time.sleep(3)
+    if not (FOFA_EMAIL and FOFA_KEY):
+        per_file = fetch_free_ip_lists()
+        count = get_run_count() + 1
+        total_new = 0
+        for filename, ip_set in per_file.items():
+            path = os.path.join(IP_DIR, filename)
+            existing = set()
+            if os.path.exists(path):
+                with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                    existing = {ln.strip() for ln in f if ln.strip() and not ln.startswith("#")}
+            merged = sorted(existing | ip_set)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("\n".join(merged) + "\n")
+            total_new += len(ip_set - existing)
+            print(f"{path} 合并后 {len(merged)} 条（新增 {len(ip_set - existing)}）")
+        save_run_count(count)
+        print(f"✅ 第一阶段完成（免费列表模式），新增 {total_new} 条，当前轮次：{count}")
+        return count
 
-    if not all_ips:
-        raise RuntimeError("爬取成功但没有解析到任何 IP，终止本次运行")
+    all_ips = fetch_fofa_ips()
+    print(f"📡 本轮获取到 {len(all_ips)} 个候选地址")
 
     province_isp_dict = {}
 
@@ -507,6 +732,9 @@ if __name__ == "__main__":
         run_count = first_stage()
     except Exception as exc:
         print(f"❌ 第一阶段失败，终止运行：{exc}", flush=True)
+        if FOFA_ALLOW_EMPTY:
+            print("⚠️ FOFA_ALLOW_EMPTY=1，本次跳过更新，不写计数、不推送", flush=True)
+            sys.exit(0)
         sys.exit(1)
 
     if run_count % 10 == 0:
