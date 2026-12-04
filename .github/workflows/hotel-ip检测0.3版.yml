@@ -1,35 +1,61 @@
 name: 酒店源
+
 on:
- # schedule:
- #   - cron: 0 */6 * * *
- workflow_dispatch:
+  schedule:
+    - cron: '0 */6 * * *'   # UTC 每 6 小时 = 北京时间 08:00 / 14:00 / 20:00 / 02:00
+  workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   run-script:
     runs-on: ubuntu-latest
-
     steps:
-    - name: Checkout Repository
-      uses: actions/checkout@v2
-  
-    - name: Set up Python
-      uses: actions/setup-python@v2
-      with:
-        python-version: 3.x
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-    - name: Install dependencies
-      run: |
-        pip install selenium requests futures eventlet
+      - name: Show python files
+        run: find . -type f -iname '*.py' | head -100
 
-    - name: run iptvpy
-      run: |
-       python ${{ github.workspace }}/Hotel/hotel-ip检测0.3版.py
-      
-    - name: 提交更新
-      run: |
-        cd $GITHUB_WORKSPACE
-        git config --local user.email "action@github.com"
-        git config --local user.name "GitHub Action"
-        git add .
-        git commit -m "更新酒店源ip"
-        git push
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install aiohttp requests
+
+      - name: Locate script
+        id: locate
+        run: |
+          SCRIPT=$(find "$GITHUB_WORKSPACE" -type f -path '*/Hotel/hotel.py' -print -quit)
+          if [ -z "$SCRIPT" ]; then
+            SCRIPT=$(find "$GITHUB_WORKSPACE" -type f -iname 'hotel*.py' -print -quit)
+          fi
+          if [ -z "$SCRIPT" ]; then
+            echo "::error::hotel script not found in repository"
+            exit 1
+          fi
+          echo "Found: $SCRIPT"
+          echo "path=$SCRIPT" >> "$GITHUB_OUTPUT"
+
+      - name: run iptvpy
+        run: python "${{ steps.locate.outputs.path }}"
+
+      - name: 提交更新
+        run: |
+          cd $GITHUB_WORKSPACE
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          git add .
+          if git diff --cached --quiet; then
+            echo "没有改动，跳过提交和推送"
+          else
+            git commit -m "更新酒店源ip"
+            git push origin main
+          fi
