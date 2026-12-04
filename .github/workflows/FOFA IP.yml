@@ -2,43 +2,48 @@ name: FOFA IP
 
 on:
   # schedule:
-  #   - cron: "*/30 * * * *"
-  workflow_dispatch:          # 手动触发
+  #   - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   fetch-and-push:
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4  # 从 v3 升级到 v4
+        uses: actions/checkout@v4
         with:
           persist-credentials: true
+          fetch-depth: 0
 
       - name: Setup Python
-        uses: actions/setup-python@v5  # 从 v4 升级到 v5
+        uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: '3.11'
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install requests
-      
+
       - name: Install ffmpeg
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
 
       - name: Run fofa_fetch.py
-        run:  |
-          python py/fofa/fofa_fetch.py
-          #python py/fofa/Detection_ip.py
-      
+        run: python py/fofa/fofa_fetch.py
+
       - name: Commit and push changes
         run: |
-          git config --global user.name "github-actions"
-          git config --global user.email "github-actions@users.noreply.github.com"
-          git add py/fofa/计数.txt
+          git config --local user.name "github-actions[bot]"
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git add py/fofa/计数.txt || true
           git add py/fofa/ip/*.txt || true
           git add py/fofa/IPTV.txt || true
-          git commit -m "自动更新：计数、IP文件、IPTV.txt" || echo "⚠️ 无需提交"
-          git push origin main || echo "⚠️ 推送失败"
+          if git diff --cached --quiet; then
+            echo "没有改动，跳过提交和推送"
+          else
+            git commit -m "自动更新：计数、IP文件、IPTV.txt"
+            git push origin main
+          fi
