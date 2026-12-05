@@ -580,6 +580,14 @@ def second_stage():
         if url_part not in unique:
             unique[url_part] = line
 
+    if not unique:
+        # 本次没拿到可用组合时保留上一版 zubo.txt，避免 IPTV.txt 被清空
+        if os.path.exists(ZUBO_FILE):
+            print("⚠️ 本次没有生成任何组合记录，保留已有 zubo.txt")
+        else:
+            print("⚠️ 本次没有生成任何组合记录，zubo.txt 仍不存在")
+        return
+
     try:
         with open(ZUBO_FILE, "w", encoding="utf-8") as f:
             for line in unique.values():
@@ -594,8 +602,22 @@ def second_stage():
 def third_stage():
     print("🧩 第三阶段：多线程检测代表频道生成 IPTV.txt 并写回可用 IP 到 ip/目录（覆盖）")
 
+    beijing_now = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
+    disclaimer_url = "https://txmov2.a.kwimgs.com/bs3/video-hls/5230086603510673905_hlsb.m3u8?pkey=AAUyMbVkU7WkimubgX0RPM_gxiBDBZ0O6NjXg8fqHAfjVU3xFbWk1Mq_dhogP1fSZfTuxFuTTP4Q9geCGPwtGGOxQWCeEZMzc8A0cmLTyXrZZWUeTZQtSukPK5Y5UyZPBuM"
+
     if not os.path.exists(ZUBO_FILE):
-        print("⚠️ zubo.txt 不存在，跳过第三阶段")
+        # 没有可用组合时也要刷新 IPTV.txt 的时间戳，避免文件长期不变
+        print("⚠️ zubo.txt 不存在，本次只刷新 IPTV.txt 时间戳")
+        try:
+            with open(IPTV_FILE, "w", encoding="utf-8") as f:
+                f.write(f"更新时间: {beijing_now}（北京时间）\n\n")
+                f.write("更新时间,#genre#\n")
+                f.write(f"{beijing_now},{disclaimer_url}\n\n")
+                for category in CHANNEL_CATEGORIES:
+                    f.write(f"{category},#genre#\n\n")
+            print("🎯 IPTV.txt 时间戳已刷新（无可用频道）")
+        except Exception as e:
+            print(f"❌ 写 IPTV.txt 失败：{e}")
         return
 
     def check_stream(url, timeout=5):
@@ -698,9 +720,6 @@ def third_stage():
             print(f"❌ 写回 {target_file} 失败：{e}")
 
     # 写 IPTV.txt（包含更新时间与分类）
-    beijing_now = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
-    disclaimer_url = "https://txmov2.a.kwimgs.com/bs3/video-hls/5230086603510673905_hlsb.m3u8?pkey=AAUyMbVkU7WkimubgX0RPM_gxiBDBZ0O6NjXg8fqHAfjVU3xFbWk1Mq_dhogP1fSZfTuxFuTTP4Q9geCGPwtGGOxQWCeEZMzc8A0cmLTyXrZZWUeTZQtSukPK5Y5UyZPBuM"
-
     try:
         with open(IPTV_FILE, "w", encoding="utf-8") as f:
             f.write(f"更新时间: {beijing_now}（北京时间）\n\n")
@@ -737,10 +756,8 @@ if __name__ == "__main__":
             sys.exit(0)
         sys.exit(1)
 
-    if run_count % 10 == 0:
-        second_stage()
-        third_stage()
-    else:
-        print("ℹ️ 本次不是 10 的倍数，跳过第二、三阶段")
+    # 每次运行都重新生成 zubo.txt 和 IPTV.txt，不再按轮次跳过
+    second_stage()
+    third_stage()
 
     print("✅ 脚本执行完成，推送交给 GitHub Actions 工作流")
