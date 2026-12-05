@@ -1,16 +1,24 @@
 name: FOFA IP
 
 on:
-  # schedule:
-  #   - cron: '*/30 * * * *'
+  schedule:
+    - cron: "*/30 * * * *"
   workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency:
+  group: fofa-ip
+  cancel-in-progress: true
+
 jobs:
   fetch-and-push:
     runs-on: ubuntu-latest
+    env:
+      # 如未在仓库 Secrets 中配置，脚本会自动走免费公开列表
+      FOFA_EMAIL: ${{ secrets.FOFA_EMAIL }}
+      FOFA_KEY: ${{ secrets.FOFA_KEY }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -21,7 +29,7 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: "3.11"
 
       - name: Install dependencies
         run: |
@@ -38,12 +46,14 @@ jobs:
         run: |
           git config --local user.name "github-actions[bot]"
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
-          git add py/fofa/计数.txt || true
-          git add py/fofa/ip/*.txt || true
-          git add py/fofa/IPTV.txt || true
+          git add -A -- py/fofa/ip py/fofa/计数.txt py/fofa/IPTV.txt
+          git add -A -- py/fofa/zubo.txt 2>/dev/null || true
           if git diff --cached --quiet; then
-            echo "没有改动，跳过提交和推送"
+            echo "没有发现文件变化，跳过提交"
           else
+            echo "本次改动文件："
+            git diff --cached --name-only
             git commit -m "自动更新：计数、IP文件、IPTV.txt"
+            git pull --rebase --autostash origin main
             git push origin main
           fi
