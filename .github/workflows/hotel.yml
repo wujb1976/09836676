@@ -2,7 +2,7 @@ name: Hotel
 
 on:
   schedule:
-    - cron: "0 1,17 * * *"
+    - cron: "0 1 * * *"
   workflow_dispatch:
 
 jobs:
